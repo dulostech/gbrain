@@ -108,6 +108,17 @@ fn child(what: &str) {
     }
 }
 
+/// Killed before a pass has given its lock on a reftable a second name, or while Git puts the tables together afterwards, it leaves one that nobody can
+/// tell from a person's until it's a minute old. Then the next pass takes it away. The one that has it has to be gone at once.
+fn a_minute_later(repo: &Path) {
+    let lock = repo.join(".git/reftable/tables.list.lock");
+    if lock.exists() && !is_of_a_pass(repo) {
+        let f = std::fs::File::options().write(true).open(&lock).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(61))
+            .unwrap();
+    }
+}
+
 #[test]
 fn a_person_and_saves_at_the_same_files() {
     if let Ok(what) = std::env::var(CHILD) {
@@ -170,6 +181,7 @@ fn a_person_and_saves_at_the_same_files() {
             }
             did.join().unwrap()
         });
+        a_minute_later(&repo);
         let mut q = Queue::open(&d.0, no_step());
         q.pass();
         git(&repo, &["add", "-A"]);

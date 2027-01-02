@@ -317,7 +317,8 @@ describe('a page longer than one run', () => {
         await engine.executeRaw('DELETE FROM pages');
         await seed(engine, 'chats/short', 500);
         const backfill = job('embed-backfill', { sourceId: 'default' }, 20_000);
-        await kept(async () => expect(await outOfTime(makeEmbedBackfillHandler(engine)(backfill.context))).toMatch(TIME_LIMIT));
+        // One answered request: this job's vectors count only if they are in the brain before its deadline, in the last tenth of its time.
+        await kept(async () => expect(await outOfTime(makeEmbedBackfillHandler(engine)(backfill.context))).toMatch(TIME_LIMIT), 1);
         backfill.done();
       });
     } finally {

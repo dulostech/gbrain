@@ -204,7 +204,7 @@ describe('SessionStart first-session section', () => {
     }));
     const late = setTimeout(() => void serve(cfg), 300);
     try {
-      const out = await sessionStart('startup', 'codex-cold-1', 'codex', {});
+      const out = await sessionStart('startup', 'codex-cold-1', 'codex');
       expect(lastOutcome()).toMatchObject({ harness: 'codex', outcome: 'delivered' });
       expect(codexSessionStartContext(out)).toContain(SECTION_HEAD);
     } finally {

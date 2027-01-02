@@ -11,13 +11,15 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Names the saves in a commit: number and hash of each.
 pub(crate) const SAVE: &str = "Gbrain-Save";
 const OURS: &str = "gbrain <gbrain@localhost>";
 /// Holds a pass's commits until the branch has them, where branches are files. In a reftable they have no name until then, as those of `git commit`. What is in `refs/worktree` belongs to one checkout only.
 const NEXT: &str = "refs/worktree/gbrain/next";
+/// A second name of the lock on the reftable that a pass has. While it's there, no other lock can be the same file.
+const LOCK: &str = "reftable.lock";
 /// So long an editor with a commit's message is waited for, and so long a commit that needs none.
 const MESSAGE: Duration = Duration::from_secs(600);
 const MOMENT: Duration = Duration::from_secs(2);
@@ -265,6 +267,11 @@ impl Remote {
 fn is_old(lock: &Path) -> bool {
     let at = fs::metadata(lock).and_then(|m| m.modified());
     at.is_ok_and(|t| t.elapsed().unwrap_or_default() > OLD_LOCK)
+}
+/// What tells a lock from the next one with its name. A file that is made right after another was deleted often gets that one's number.
+fn same_lock(lock: &Path) -> Option<(u64, u64, SystemTime)> {
+    let m = fs::metadata(lock).ok()?;
+    Some((m.dev(), m.ino(), m.modified().ok()?))
 }
 /// A name that isn't UTF-8. Two of them can look the same here, so nothing is done with such a file.
 fn is_odd(path: &str) -> bool {
@@ -862,7 +869,9 @@ impl Repo {
         let done = self.swap_it(entries, from, new, ours);
         if self.has_reftable()? {
             // Our Git has let go of its lock by now. Whoever has it from here on isn't us.
-            let _ = fs::remove_file(self.files.own.join("going"));
+            for file in ["going", LOCK] {
+                let _ = fs::remove_file(self.files.own.join(file));
+            }
         }
         done
     }
@@ -1025,6 +1034,8 @@ impl Repo {
         going.write_all(new.as_bytes())?;
         going.sync_all()?;
         let none = "0".repeat(new.len());
+        let ours = self.files.own.join(LOCK);
+        let _ = fs::remove_file(&ours);
         let mut c = self.git();
         c.args(["update-ref", "-m", "gbrain: saves", "--stdin"]);
         let mut git = Going::start(&mut c)?;
@@ -1034,7 +1045,12 @@ impl Repo {
             2,
         );
         match ready {
-            Ok(()) => Ok(Some(git)),
+            Ok(()) => {
+                if self.has_reftable()? {
+                    let _ = fs::hard_link(self.shared.join("reftable/tables.list.lock"), ours);
+                }
+                Ok(Some(git))
+            }
             Err(why) if crate::run::is_locked(&why) || why.contains("but expected") => Ok(None),
             Err(_) if self.head()?.as_deref().unwrap_or(&none) != from => Ok(None),
             Err(why) => Err(Error::Git(why)),
@@ -1074,10 +1090,10 @@ impl Repo {
                 && !going.is_empty()
                 && self.head()?.is_some_and(|h| h.as_bytes() == going))
         };
-        let lock = at(&head);
+        let lock = same_lock(&head);
         if !is_ours && lock.is_some() && moved()? {
             std::thread::sleep(Duration::from_millis(200));
-            if at(&head) == lock && moved()? {
+            if same_lock(&head) == lock && moved()? {
                 let _ = fs::remove_file(&head);
             }
         }
@@ -1087,35 +1103,27 @@ impl Repo {
             }
         }
         if self.has_reftable()? {
-            self.left_in_reftable(&text(&going))
+            self.left_in_reftable()
         } else {
             Ok(())
         }
     }
-    /// A reftable has one lock for all branches, and it's empty whoever took it. Ours is one from the moment in which a pass that didn't end wrote down where the
-    /// branch is `going`, if the branch didn't get there since and nobody lets go of the lock. Others go when they're old.
-    fn left_in_reftable(&self, going: &str) -> Result<()> {
+    /// A reftable has one lock for all branches, and it's empty whoever took it. Ours is the one that a pass gave a second name when its Git had it. If a
+    /// person's is taken away, his Git and the next one both write the list of tables, and every branch can be gone. So all others stay until they're old.
+    fn left_in_reftable(&self) -> Result<()> {
         let at = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-        let when = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
-        let began = when(&self.files.own.join("going"));
-        // What puts the checkout back as it was locks the branch and leaves it where it is.
-        let moved = when(&self.shared.join("reftable/tables.list")) >= began;
+        let lock = self.shared.join("reftable/tables.list.lock");
+        let ours = at(&self.files.own.join(LOCK));
+        let is_ours = || ours.is_some() && at(&lock) == ours;
+        // Its Git may have outlived the pass, and takes it away by itself.
+        let begin = Instant::now();
+        while is_ours() && begin.elapsed() < MOMENT {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if is_ours() {
+            let _ = fs::remove_file(&lock);
+        }
         for folder in self.reftables() {
-            let lock = folder.join("tables.list.lock");
-            let there = at(&lock);
-            let after = (began.zip(when(&lock))).and_then(|(b, l)| l.duration_since(b).ok());
-            if after.is_some_and(|t| t < MOMENT)
-                && !going.is_empty()
-                && !(moved
-                    && self
-                        .head()?
-                        .is_some_and(|h| h == going || self.is_part_of(going, &h)))
-            {
-                std::thread::sleep(Duration::from_millis(500));
-                if at(&lock) == there {
-                    let _ = fs::remove_file(&lock);
-                }
-            }
             for one in fs::read_dir(&folder)? {
                 let path = one?.path();
                 if path.extension().is_some_and(|e| e == "lock") && is_old(&path) {

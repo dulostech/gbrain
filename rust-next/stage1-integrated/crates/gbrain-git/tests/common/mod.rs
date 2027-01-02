@@ -4,6 +4,7 @@
 use gbrain_git::{Base, Bytes, File, Held, InGit, Repo, Save, Step, Who};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -86,6 +87,11 @@ pub fn has_reftable() -> bool {
     let out = Command::new("git").args(["init", "-h"]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).contains("--ref-format")
 }
+/// Whether a pass has this lock on a reftable, or had it when it was killed.
+pub fn is_of_a_pass(repo: &Path) -> bool {
+    let at = |p: &str| std::fs::metadata(repo.join(".git").join(p)).map(|m| (m.dev(), m.ino()));
+    at("gbrain/reftable.lock").is_ok_and(|o| at("reftable/tables.list.lock").is_ok_and(|l| l == o))
+}
 /// `refs`: how the repository keeps its branches.
 pub fn start_as(dir: &Path, refs: &str) {
     git(dir, &["init", "-q", "-b", "main", "."]);
@@ -140,7 +146,9 @@ impl Queue {
         let at = dir.join("queue");
         let text = std::fs::read_to_string(&at).unwrap_or_default();
         let whole = &text[..text.rfind('\n').map_or(0, |n| n + 1)];
-        std::fs::write(&at, whole).unwrap();
+        // Written over in place, it would be empty for whoever is killed right then.
+        std::fs::write(dir.join("queue.new"), whole).unwrap();
+        std::fs::rename(dir.join("queue.new"), &at).unwrap();
         Self {
             waiting: whole
                 .lines()
